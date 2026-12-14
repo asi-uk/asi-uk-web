@@ -42,6 +42,7 @@ This is a Next.js 16 website for ASI UK (Adventist-laymen's Services and Industr
 - Global layout includes MainHeader and Footer on all pages
 - Error boundaries at global and form-specific levels (error.tsx files)
 - Global 404 page and loading skeleton
+- Notion membership database property names/types live in `lib/notion-membership-schema.ts`, shared by the form submission (`lib/notion.ts`, which retries without mismatched fields) and the daily Vercel Cron health check (`/api/cron/notion-health`, needs `CRON_SECRET`)
 
 ### Content Management
 - Constitution content is stored as structured JSON in `data/constitution.json`
