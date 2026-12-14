@@ -1,5 +1,12 @@
-import { Client } from "@notionhq/client";
+import { Client, APIErrorCode, isNotionClientError } from "@notionhq/client";
 import { MembershipFormDataForServices as MembershipFormData } from "@/lib/schemas/membership-form";
+import {
+    MEMBERSHIP_PROPERTIES,
+    MembershipPropertyName,
+    PropertyValue,
+    parseNotionValidationMessage,
+    toNotionPropertyValue,
+} from "@/lib/notion-membership-schema";
 
 // Initialize Notion client
 const notion = new Client({
@@ -8,6 +15,14 @@ const notion = new Client({
 
 // Re-export for backwards compatibility
 export type { MembershipFormData };
+
+// A field that Notion wouldn't accept, so it was left off the database row
+// and written into the page body instead.
+export interface DroppedField {
+    name: string;
+    value: string;
+    reason: string;
+}
 
 // Helper to format the full membership type string
 function formatMembershipType(data: MembershipFormData): string {
@@ -32,7 +47,99 @@ export function getNotionPageUrl(pageId: string): string {
     return `https://www.notion.so/${idWithoutDashes}`;
 }
 
-export async function createMembershipApplication(data: MembershipFormData): Promise<{ success: boolean; pageId?: string; error?: string }> {
+function orgTypeLabel(orgType: MembershipFormData["orgType"]): string {
+    return orgType === "ForProfit" ? "For-Profit" : "Not-for-Profit";
+}
+
+// Map the form data onto Notion property names. Empty values are left out.
+function buildPropertyValues(data: MembershipFormData): Partial<Record<MembershipPropertyName, PropertyValue>> {
+    const values: Partial<Record<MembershipPropertyName, PropertyValue | null | undefined>> = {
+        "Name": formatApplicantName(data),
+        "Email": data.email,
+        "Phone": data.phoneNumber,
+        "Submission Date": new Date().toISOString(),
+        "Status": "Pending Review",
+        "Membership Category": data.membershipCategory,
+        "Membership Type": formatMembershipType(data),
+        "Title": data.title,
+        "First Name": data.firstName,
+        "Surname": data.surname,
+        "Is Church Member": data.isChurchMember,
+        "Privacy Accepted": data.privacyPolicyAccepted,
+        "Marketing Consent": data.marketingConsent,
+        "Comments": data.comments,
+        "Is Church Employed": data.isChurchEmployed,
+        "Local Church": data.localChurchName,
+        "Pastor Name": data.localChurchPastorName,
+        "Pastor Phone": data.localChurchPastorPhone,
+    };
+
+    if (data.membershipType === "Organisation") {
+        Object.assign(values, {
+            "Org Type": data.orgType ? orgTypeLabel(data.orgType) : undefined,
+            "Org Name": data.orgName,
+            "Org Legal Name": data.orgLegalName,
+            "Applicant Role": data.orgApplicantRole,
+            "Org Description": data.orgDescription,
+            "Org Address": data.orgAddress,
+            "Org Postal Address": data.orgPostalAddress,
+            "Org Phone": data.orgPhone,
+            "Org Email": data.orgEmail,
+            "Org Employees": data.orgEmployees,
+            "Org Years in Operation": data.orgYearsInOperation,
+            "Org Website": data.orgWebsite,
+            "Org Religious Mission": data.orgIsReligiousMission,
+            "Org Church Controlled": data.orgIsChurchControlled,
+            "K 05 05 Compliant": data.orgK0505IsAgreed,
+        });
+    }
+
+    const result: Partial<Record<MembershipPropertyName, PropertyValue>> = {};
+    for (const [name, value] of Object.entries(values) as [MembershipPropertyName, PropertyValue | null | undefined][]) {
+        if (value === null || value === undefined || value === "") continue;
+        result[name] = value;
+    }
+    return result;
+}
+
+function describeProblem(kind: string, actualType?: string): string {
+    if (kind === "missing") return "property not found in Notion";
+    if (kind === "wrong_type") return `property is now a ${actualType} in Notion`;
+    return "Notion rejected the value";
+}
+
+// Page body listing fields that couldn't go into their columns, so nothing is lost
+function droppedFieldsBlocks(dropped: DroppedField[]) {
+    const text = (content: string) => [{ type: "text" as const, text: { content: content.slice(0, 2000) } }];
+    return [
+        {
+            object: "block" as const,
+            type: "callout" as const,
+            callout: {
+                rich_text: text(
+                    "Some fields couldn't be saved to their columns because they no longer match the database. " +
+                    "Copy them across by hand, and check the property names in lib/notion-membership-schema.ts.",
+                ),
+                icon: { type: "emoji" as const, emoji: "⚠️" as const },
+                color: "yellow_background" as const,
+            },
+        },
+        ...dropped.map((f) => ({
+            object: "block" as const,
+            type: "bulleted_list_item" as const,
+            bulleted_list_item: { rich_text: text(`${f.name}: ${f.value}  (${f.reason})`) },
+        })),
+    ];
+}
+
+const MAX_ATTEMPTS = 3;
+
+export async function createMembershipApplication(data: MembershipFormData): Promise<{
+    success: boolean;
+    pageId?: string;
+    error?: string;
+    droppedFields?: DroppedField[];
+}> {
     const databaseId = process.env.NOTION_DATABASE_ID;
 
     if (!databaseId) {
@@ -43,115 +150,62 @@ export async function createMembershipApplication(data: MembershipFormData): Pro
         return { success: false, error: "Notion API key not configured" };
     }
 
-    try {
-        // Build the properties object for Notion
-        const properties: Record<string, any> = {
-            // Title field (required for Notion databases)
-            "Name": {
-                title: [{ text: { content: formatApplicantName(data) } }]
-            },
-            // Basic fields
-            "Email": { email: data.email },
-            "Phone": { phone_number: data.phoneNumber },
-            "Submission Date": { date: { start: new Date().toISOString() } },
-            "Status": { select: { name: "Pending Review" } },
+    const values = buildPropertyValues(data);
+    const dropped: DroppedField[] = [];
 
-            // Membership info
-            "Membership Category": { select: { name: data.membershipCategory } },
-            "Membership Type": { rich_text: [{ text: { content: formatMembershipType(data) } }] },
-
-            // Personal info
-            "Title": { select: { name: data.title } },
-            "First Name": { rich_text: [{ text: { content: data.firstName } }] },
-            "Surname": { rich_text: [{ text: { content: data.surname } }] },
-
-            // Church info
-            "Is Church Member": { select: { name: data.isChurchMember } },
-
-            // Consent
-            "Privacy Accepted": { checkbox: data.privacyPolicyAccepted },
-            "Marketing Consent": { checkbox: data.marketingConsent },
-        };
-
-        // Add comments if provided
-        if (data.comments) {
-            properties["Comments"] = { rich_text: [{ text: { content: data.comments } }] };
+    // Numbers that don't parse can't go in a number column: keep them as text in the page body
+    for (const name of Object.keys(values) as MembershipPropertyName[]) {
+        if (MEMBERSHIP_PROPERTIES[name] === "number" && !Number.isFinite(parseInt(String(values[name]), 10))) {
+            dropped.push({ name, value: String(values[name]), reason: "not a number" });
+            delete values[name];
         }
-
-        // Add optional fields only if they have values
-        if (data.isChurchEmployed) {
-            properties["Is Church Employed"] = { select: { name: data.isChurchEmployed } };
-        }
-        if (data.localChurchName) {
-            properties["Local Church"] = { rich_text: [{ text: { content: data.localChurchName } }] };
-        }
-        if (data.localChurchPastorName) {
-            properties["Pastor Name"] = { rich_text: [{ text: { content: data.localChurchPastorName } }] };
-        }
-        if (data.localChurchPastorPhone) {
-            properties["Pastor Phone"] = { rich_text: [{ text: { content: data.localChurchPastorPhone } }] };
-        }
-
-        // Organisation fields (when applicable)
-        if (data.membershipType === "Organisation") {
-            if (data.orgType) {
-                properties["Org Type"] = { select: { name: data.orgType === "ForProfit" ? "For-Profit" : "Not-for-Profit" } };
-            }
-            if (data.orgName) {
-                properties["Org Name"] = { rich_text: [{ text: { content: data.orgName } }] };
-            }
-            if (data.orgLegalName) {
-                properties["Org Legal Name"] = { rich_text: [{ text: { content: data.orgLegalName } }] };
-            }
-            if (data.orgApplicantRole) {
-                properties["Applicant Role"] = { rich_text: [{ text: { content: data.orgApplicantRole } }] };
-            }
-            if (data.orgDescription) {
-                properties["Org Description"] = { rich_text: [{ text: { content: data.orgDescription } }] };
-            }
-            if (data.orgAddress) {
-                properties["Org Address"] = { rich_text: [{ text: { content: data.orgAddress } }] };
-            }
-            if (data.orgPostalAddress) {
-                properties["Org Postal Address"] = { rich_text: [{ text: { content: data.orgPostalAddress } }] };
-            }
-            if (data.orgPhone) {
-                properties["Org Phone"] = { phone_number: data.orgPhone };
-            }
-            if (data.orgEmail) {
-                properties["Org Email"] = { email: data.orgEmail };
-            }
-            if (data.orgEmployees) {
-                properties["Org Employees"] = { number: parseInt(data.orgEmployees, 10) };
-            }
-            if (data.orgYearsInOperation) {
-                properties["Org Years in Operation"] = { number: parseInt(data.orgYearsInOperation, 10) };
-            }
-            if (data.orgWebsite) {
-                properties["Org Website"] = { url: data.orgWebsite };
-            }
-            if (data.orgIsReligiousMission) {
-                properties["Org Religious Mission"] = { select: { name: data.orgIsReligiousMission } };
-            }
-            if (data.orgIsChurchControlled) {
-                properties["Org Church Controlled"] = { select: { name: data.orgIsChurchControlled } };
-            }
-            if (data.orgK0505IsAgreed) {
-                properties["K 05 05 Compliant"] = { select: { name: data.orgK0505IsAgreed } };
-            }
-        }
-
-        const response = await notion.pages.create({
-            parent: { database_id: databaseId },
-            properties,
-        });
-
-        return { success: true, pageId: response.id };
-    } catch (error) {
-        console.error("Notion API error:", error);
-        return {
-            success: false,
-            error: error instanceof Error ? error.message : "Failed to create Notion entry"
-        };
     }
+
+    // Try to create the page. If Notion rejects some properties (renamed,
+    // deleted or retyped in Notion), drop just those and try again, rather than
+    // losing the whole entry.
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        const properties: Record<string, any> = {};
+        for (const [name, value] of Object.entries(values) as [MembershipPropertyName, PropertyValue][]) {
+            const type = MEMBERSHIP_PROPERTIES[name];
+            properties[name] = toNotionPropertyValue(type, type === "number" ? parseInt(String(value), 10) : value);
+        }
+
+        try {
+            const response = await notion.pages.create({
+                parent: { database_id: databaseId },
+                properties,
+                ...(dropped.length > 0 ? { children: droppedFieldsBlocks(dropped) } : {}),
+            });
+
+            if (dropped.length > 0) {
+                console.warn("Notion entry created without some fields:", dropped.map((f) => f.name).join(", "));
+            }
+            return { success: true, pageId: response.id, droppedFields: dropped };
+        } catch (error) {
+            const isValidationError = isNotionClientError(error) && error.code === APIErrorCode.ValidationError;
+            const problems = isValidationError
+                ? parseNotionValidationMessage(error.message, Object.keys(values))
+                : [];
+
+            if (problems.length === 0 || attempt === MAX_ATTEMPTS) {
+                console.error("Notion API error:", error);
+                return {
+                    success: false,
+                    error: error instanceof Error ? error.message : "Failed to create Notion entry",
+                    droppedFields: dropped,
+                };
+            }
+
+            console.warn(`Notion rejected ${problems.length} field(s); retrying without them:`, error.message);
+            for (const p of problems) {
+                const name = p.name as MembershipPropertyName;
+                dropped.push({ name, value: String(values[name]), reason: describeProblem(p.kind, p.actualType) });
+                delete values[name];
+            }
+        }
+    }
+
+    // Unreachable: the loop always returns
+    return { success: false, error: "Failed to create Notion entry" };
 }

@@ -77,7 +77,7 @@ export function generateApplicantEmailHtml(data: MembershipFormData): string {
 }
 
 // Generate HTML email for admin notification
-export function generateAdminEmailHtml(data: MembershipFormData, notionPageUrl?: string): string {
+export function generateAdminEmailHtml(data: MembershipFormData, notionPageUrl?: string, droppedFieldNames: string[] = []): string {
     const fullName = `${data.title} ${data.firstName} ${data.surname}`;
     const submissionDate = new Date().toLocaleDateString("en-GB", {
         weekday: "long",
@@ -128,6 +128,12 @@ export function generateAdminEmailHtml(data: MembershipFormData, notionPageUrl?:
 
     <div style="border: 1px solid #ddd; border-top: none; padding: 20px; border-radius: 0 0 8px 8px;">
         <p style="color: #666; font-size: 14px; margin-top: 0;">Submitted: ${submissionDate}</p>
+
+        ${droppedFieldNames.length > 0 ? `
+        <div style="margin-bottom: 20px; padding: 15px; background-color: #fff4d6; border: 1px solid #e6a700; border-radius: 8px;">
+            <p style="margin: 0; font-size: 14px;"><strong>Check Notion:</strong> this application was saved, but these fields didn't match the Notion database and were added to the page body instead: <strong>${droppedFieldNames.join(", ")}</strong>. Please copy them into their columns, and check whether a property was renamed or removed in Notion.</p>
+        </div>
+        ` : ""}
 
         <h3 style="color: #1e3a5f;">Applicant Details</h3>
         <table style="width: 100%; border-collapse: collapse;">
@@ -321,7 +327,7 @@ export async function sendApplicantConfirmationEmail(data: MembershipFormData): 
 }
 
 // Send notification email to admin
-export async function sendAdminNotificationEmail(data: MembershipFormData, notionPageUrl?: string): Promise<{ success: boolean; error?: string }> {
+export async function sendAdminNotificationEmail(data: MembershipFormData, notionPageUrl?: string, droppedFieldNames: string[] = []): Promise<{ success: boolean; error?: string }> {
     if (!resend) {
         console.warn("Resend not configured - skipping admin notification email");
         return { success: false, error: "Email service not configured" };
@@ -333,8 +339,10 @@ export async function sendAdminNotificationEmail(data: MembershipFormData, notio
         const { error } = await resend.emails.send({
             from: FROM_EMAIL,
             to: ADMIN_EMAIL,
-            subject: `New Membership Application: ${fullName}`,
-            html: generateAdminEmailHtml(data, notionPageUrl),
+            subject: droppedFieldNames.length > 0
+                ? `[CHECK NOTION] New Membership Application: ${fullName}`
+                : `New Membership Application: ${fullName}`,
+            html: generateAdminEmailHtml(data, notionPageUrl, droppedFieldNames),
         });
 
         if (error) {

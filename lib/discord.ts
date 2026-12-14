@@ -6,6 +6,8 @@ interface DiscordNotificationParams {
     email: string;
     notionPageUrl?: string;
     notionFailed?: boolean;
+    // Fields Notion wouldn't accept; the entry was saved without them
+    droppedFieldNames?: string[];
 }
 
 export async function sendDiscordNotification(params: DiscordNotificationParams): Promise<{ success: boolean; error?: string }> {
@@ -40,6 +42,12 @@ export async function sendDiscordNotification(params: DiscordNotificationParams)
             value: "FAILED - check email for details",
             inline: false,
         });
+    } else if (params.notionPageUrl && params.droppedFieldNames?.length) {
+        fields.push({
+            name: "Notion",
+            value: `[View Application](${params.notionPageUrl}) - saved, but these fields didn't match the database and are in the page body instead: ${params.droppedFieldNames.join(", ")}`,
+            inline: false,
+        });
     } else if (params.notionPageUrl) {
         fields.push({
             name: "Notion",
@@ -48,11 +56,14 @@ export async function sendDiscordNotification(params: DiscordNotificationParams)
         });
     }
 
+    const hasDroppedFields = !params.notionFailed && !!params.droppedFieldNames?.length;
     const embed = {
         title: params.notionFailed
             ? "[MANUAL ENTRY NEEDED] New Membership Application"
-            : "New Membership Application",
-        color: params.notionFailed ? 0xcc0000 : 0x1e3a5f,
+            : hasDroppedFields
+                ? "[CHECK NOTION] New Membership Application"
+                : "New Membership Application",
+        color: params.notionFailed ? 0xcc0000 : hasDroppedFields ? 0xe6a700 : 0x1e3a5f,
         fields,
         timestamp: new Date().toISOString(),
     };

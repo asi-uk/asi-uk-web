@@ -33,6 +33,9 @@ export async function membershipFormSubmitAction(formData: FormData): Promise<Su
             ? getNotionPageUrl(notionResult.pageId)
             : undefined;
         const notionFailed = !notionResult.success;
+        const droppedFieldNames = notionResult.success
+            ? (notionResult.droppedFields ?? []).map((f) => f.name)
+            : [];
 
         if (notionFailed) {
             console.error("Notion creation failed (non-fatal):", notionResult.error);
@@ -52,7 +55,7 @@ export async function membershipFormSubmitAction(formData: FormData): Promise<Su
             // 2. Admin email - fallback version if Notion failed, normal version otherwise
             notionFailed
                 ? sendFallbackAdminEmail(serviceData, notionResult.error || "Unknown Notion error")
-                : sendAdminNotificationEmail(serviceData, notionPageUrl),
+                : sendAdminNotificationEmail(serviceData, notionPageUrl, droppedFieldNames),
             // 3. Discord notification - always
             sendDiscordNotification({
                 applicantName: `${serviceData.firstName} ${serviceData.surname}`,
@@ -60,6 +63,7 @@ export async function membershipFormSubmitAction(formData: FormData): Promise<Su
                 email: serviceData.email,
                 notionPageUrl,
                 notionFailed,
+                droppedFieldNames,
             }),
         ]);
 
